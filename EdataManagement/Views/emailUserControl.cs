@@ -151,8 +151,32 @@ namespace EdataManagement.Views
             // counting "กำลังส่งเมล 2/3" - nothing can be clicked twice meanwhile
             using (SettingBusy.Begin(this, SettingBusy.SENDING))
             {
+                emailCls.BeginSendRound();
                 SendMails();
             }
+        }
+
+        /// <summary>
+        /// A Send round went through: wait until Outlook has sent out what the round put in its Outbox (up to 3 minutes,
+        /// EmailCls.WaitSentMailsLeftOutbox), then "ส่งอีเมล์สำเร็จ" - or name the mails still in the Outbox.
+        /// </summary>
+        private void ShowFinished(string message)
+        {
+            List<string> stuck = emailCls.WaitSentMailsLeftOutbox();
+            SettingBusy.Pause();
+
+            if (stuck.Count == 0)
+            {
+                MessageBox.Show(message, "FINISHED", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            MessageBox.Show("สร้างเมลครบแล้ว แต่ผ่านไป 3 นาที เมลต่อไปนี้ยังค้างอยู่ใน Outbox ของ Outlook:\n" +
+                            string.Join("\n", stuck.Select(s => "  - " + s)) + "\n\n" +
+                            "Outlook เปิดค้างไว้ให้แล้ว จะส่งต่อเองเมื่อพร้อม อย่าเพิ่งปิด Outlook\n" +
+                            "เช็คได้ที่ Outbox ของ Outlook แบบเก่า (classic) - New Outlook มองไม่เห็นกล่องนี้\n" +
+                            "อย่ากดส่งซ้ำก่อนเช็ค ไม่อย่างนั้นผู้รับจะได้เมลซ้ำ",
+                            "Outlook ยังส่งเมลไม่ออก", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         private void SendMails()
@@ -303,7 +327,7 @@ namespace EdataManagement.Views
 
                 this.Parent.Controls.Remove(this);
                 mf.clearDataForm();
-                MessageBox.Show(successMessage, "FINISHED", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ShowFinished(successMessage);
                 return;
             }
 
@@ -389,7 +413,7 @@ namespace EdataManagement.Views
 
                 this.Parent.Controls.Remove(this);
                 mf.clearDataForm();
-                MessageBox.Show(dt.Rows.Count > 1 ? $"ส่งอีเมล์สำเร็จ {dt.Rows.Count} ฉบับ" : "ส่งอีเมล์สำเร็จ", "FINISHED", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ShowFinished(dt.Rows.Count > 1 ? $"ส่งอีเมล์สำเร็จ {dt.Rows.Count} ฉบับ" : "ส่งอีเมล์สำเร็จ");
                 return;
             }
             else if (sldt.Rows.Count != 0 && dt.Rows.Count == 2)
@@ -498,7 +522,7 @@ namespace EdataManagement.Views
 
                 this.Parent.Controls.Remove(this);
                 mf.clearDataForm();
-                MessageBox.Show(successMessage, "FINISHED", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ShowFinished(successMessage);
                 return;
             }
             else if (wfdt.Rows.Count != 0 && dt.Rows.Count == 3)
@@ -657,7 +681,7 @@ namespace EdataManagement.Views
 
                 this.Parent.Controls.Remove(this);
                 mf.clearDataForm();
-                MessageBox.Show(successMessage, "FINISHED", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ShowFinished(successMessage);
                 return;
             }
             else if (dt.Rows.Count == 1)
@@ -706,7 +730,7 @@ namespace EdataManagement.Views
 
                     if (emailCls.SendEmail(prop, rpWord) == true)
                     {
-                        MessageBox.Show("ส่งอีเมล์สำเร็จ", "FINISHED", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        ShowFinished("ส่งอีเมล์สำเร็จ");
                         this.Parent.Controls.Remove(this);
                         mf.clearDataForm();
                         return;
@@ -809,7 +833,7 @@ namespace EdataManagement.Views
 
                 this.Parent.Controls.Remove(this);
                 mf.clearDataForm();
-                MessageBox.Show(successMessage, "FINISHED", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                ShowFinished(successMessage);
                 return;
             }
         }

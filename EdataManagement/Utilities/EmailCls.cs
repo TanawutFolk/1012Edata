@@ -738,6 +738,183 @@ namespace EdataManagement.Utilities
         private sealed class SendStep
         {
             public string Text = "เปิด Outlook";
+
+            /// <summary>KeepOutlookOpen opened an Outlook window (it may have come over 1012).</summary>
+            public bool OpenedOutlookWindow;
+        }
+
+        // Outlook "Send" only puts a mail in the Outbox; Outlook sends it on its own afterwards. A Send round ends by waiting
+        // until what it put there has gone (WaitSentMailsLeftOutbox) - up to OUTBOX_WAIT_MS, looking every OUTBOX_POLL_MS,
+        // and asking Outlook to send / receive again every OUTBOX_RESYNC_MS while something is still there.
+        private const int OUTBOX_WAIT_MS = 180000;
+        private const int OUTBOX_POLL_MS = 3000;
+        private const int OUTBOX_RESYNC_MS = 30000;
+
+        /// <summary>Subjects of the mails this Send round really sent (drafts of test mode are not), see BeginSendRound.</summary>
+        private readonly List<string> _sentSubjects = new List<string>();
+
+        /// <summary>A Send round starts: forget the mails of the one before.</summary>
+        public void BeginSendRound()
+        {
+            _sentSubjects.Clear();
+        }
+
+        /// <summary>
+        /// End of a Send round, on the UI thread under its loading sheet: wait until every mail the round sent has left the
+        /// Outlook Outbox, for up to OUTBOX_WAIT_MS. Returns the subjects still in the Outbox then (empty = all gone).
+        /// 2026-11-23: the last mail of a round sat in the Outbox up to 29 minutes with "ส่งอีเมล์สำเร็จ" shown - now it is said.
+        /// </summary>
+        public List<string> WaitSentMailsLeftOutbox()
+        {
+            List<string> waiting = new List<string>(_sentSubjects);
+            if (waiting.Count == 0) return waiting;
+
+            Stopwatch clock = Stopwatch.StartNew();
+            long lastSync = 0;   // SendWithOutlook has just started one
+            SettingBusy.SetText("รอ Outlook ส่งเมลออก...");
+
+            while (true)
+            {
+                bool sync = clock.ElapsedMilliseconds - lastSync >= OUTBOX_RESYNC_MS;
+                if (sync) lastSync = clock.ElapsedMilliseconds;
+
+                List<string> asked = waiting;
+                try
+                {
+                    waiting = SettingBusy.RunSta(Form.ActiveForm, null, () => SubjectsInOutbox(asked, sync), null);
+                }
+                catch (Exception)
+                {
+                    // the Outbox could not be read this time (it changes while Outlook sends) - keep the list, look again
+                }
+
+                if (waiting.Count == 0 || clock.ElapsedMilliseconds >= OUTBOX_WAIT_MS) return waiting;
+
+                SettingBusy.SetText($"รอ Outlook ส่งเมลออก... เหลือ {waiting.Count} ฉบับ ({clock.ElapsedMilliseconds / 1000} วินาที)");
+                Stopwatch pause = Stopwatch.StartNew();
+                while (pause.ElapsedMilliseconds < OUTBOX_POLL_MS)
+                {
+                    SettingBusy.Progress(null);
+                    System.Threading.Thread.Sleep(50);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Which of subjects are still in the Outlook Outbox (a subject sent twice counts twice); startSync: when one is,
+        /// start send / receive again. Reads the Subject only - an item opened in the Outbox would stop being sent.
+        /// On the STA thread SettingBusy.RunSta starts.
+        /// </summary>
+        private static List<string> SubjectsInOutbox(List<string> subjects, bool startSync)
+        {
+            List<string> left = new List<string>();
+            Outlook.Application app = null;
+            Outlook.NameSpace session = null;
+            Outlook.MAPIFolder outbox = null;
+            Outlook.Items items = null;
+
+            using (OutlookMessageFilter.Register())
+            {
+                try
+                {
+                    app = new Outlook.Application();
+                    session = app.GetNamespace("MAPI");
+                    outbox = session.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderOutbox);
+                    items = outbox.Items;
+
+                    List<string> inOutbox = new List<string>();
+                    int count = items.Count;
+                    for (int i = 1; i <= count; i++)
+                    {
+                        object item = items.Item(i);
+                        try
+                        {
+                            Outlook.MailItem mail = item as Outlook.MailItem;
+                            if (mail != null) inOutbox.Add((mail.Subject ?? "").Trim());
+                        }
+                        finally
+                        {
+                            ReleaseCom(item);
+                        }
+                    }
+
+                    foreach (string subject in subjects)
+                    {
+                        int at = inOutbox.IndexOf((subject ?? "").Trim());
+                        if (at < 0) continue;
+                        left.Add(subject);
+                        inOutbox.RemoveAt(at);
+                    }
+
+                    if (left.Count > 0 && startSync) StartSendReceive(session);
+                }
+                finally
+                {
+                    ReleaseCom(items);
+                    ReleaseCom(outbox);
+                    ReleaseCom(session);
+                    ReleaseCom(app);
+                }
+            }
+            return left;
+        }
+
+        /// <summary>Send / receive of the first send / receive group (what Outlook's F9 does for it).</summary>
+        private static void StartSendReceive(Outlook.NameSpace session)
+        {
+            Outlook.SyncObjects syncs = session.SyncObjects;
+            Outlook.SyncObject sync = null;
+            try
+            {
+                if (syncs.Count < 1) return;
+                sync = syncs.Item(1);
+                sync.Start();
+            }
+            finally
+            {
+                ReleaseCom(sync);
+                ReleaseCom(syncs);
+            }
+        }
+
+        /// <summary>
+        /// Classic Outlook started by this program has no window, and closes itself as soon as the last mail lets go of it -
+        /// before it has sent what is in its Outbox (2026-11-23: on a PC with only New Outlook open, the last mail of a Send
+        /// round sat in classic Outlook's Outbox until Outlook next started, up to 29 minutes, with no error; New Outlook
+        /// cannot see that Outbox). A window of its own, minimized, keeps it running like an Outlook the user opened.
+        /// True when the window was opened here.
+        /// </summary>
+        private static bool KeepOutlookOpen(Outlook.Application app)
+        {
+            Outlook.Explorers explorers = null;
+            Outlook.NameSpace session = null;
+            Outlook.MAPIFolder inbox = null;
+            Outlook.Explorer explorer = null;
+            try
+            {
+                explorers = app.Explorers;
+                if (explorers.Count > 0) return false;   // the user has Outlook open
+
+                session = app.GetNamespace("MAPI");
+                inbox = session.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderInbox);
+                explorer = explorers.Add(inbox, Outlook.OlFolderDisplayMode.olFolderDisplayNormal);
+                explorer.Display();
+                explorer.WindowState = Outlook.OlWindowState.olMinimized;
+                return true;
+            }
+            finally
+            {
+                ReleaseCom(explorer);
+                ReleaseCom(inbox);
+                ReleaseCom(session);
+                ReleaseCom(explorers);
+            }
+        }
+
+        private static void ReleaseCom(object comObject)
+        {
+            if (comObject != null && System.Runtime.InteropServices.Marshal.IsComObject(comObject))
+                System.Runtime.InteropServices.Marshal.ReleaseComObject(comObject);
         }
 
         /// <summary>
@@ -746,10 +923,12 @@ namespace EdataManagement.Utilities
         /// stays alive under the loading sheet: no call crosses threads (the old separate send thread made
         /// _MailItem.Send fail with TargetException after 250 attachments) and a busy Outlook is retried
         /// (OutlookMessageFilter). Inside a counted Send (SettingBusy.StartCount) the sheet moves to the next mail.
+        /// Outlook is kept open with a window (KeepOutlookOpen) and each mail sent is noted for WaitSentMailsLeftOutbox.
         /// </summary>
         public bool SendEmail(EmailProperty prop, EmailProperty.replaceWord itemData)
         {
             SettingBusy.NextCount();
+            Form owner = Form.ActiveForm;
 
             // not on the production database -> never send, see MailSafety
             bool testMode = MailSafety.IsTestMode;
@@ -779,12 +958,15 @@ namespace EdataManagement.Utilities
             try
             {
                 // inside a Send the sheet keeps its "กำลังส่งเมล 2/3"; alone it says SENDING
-                SettingBusy.RunSta(Form.ActiveForm, SettingBusy.IsActive ? null : SettingBusy.SENDING, () =>
+                SettingBusy.RunSta(owner, SettingBusy.IsActive ? null : SettingBusy.SENDING, () =>
                 {
                     SendWithOutlook(prop, itemData, addRecipients, draftOnly, step);
                     return true;
                 }, "ถ้าค้างนาน ให้ดูว่า Outlook มีหน้าต่างให้กดยืนยันหรือไม่");
 
+                if (!draftOnly) _sentSubjects.Add(itemData.subject ?? "");
+                // the Outlook window just opened may have come over 1012
+                if (step.OpenedOutlookWindow && owner != null && !owner.IsDisposed) owner.Activate();
                 return true;
             }
             catch (Exception ex)
@@ -826,6 +1008,8 @@ namespace EdataManagement.Utilities
                     // 1. สร้าง Object Outlook Application
                     step.Text = "เปิด Outlook";
                     app = new Outlook.Application();
+                    step.Text = "เปิดหน้าต่าง Outlook";
+                    if (KeepOutlookOpen(app)) step.OpenedOutlookWindow = true;
                     step.Text = "สร้างเมล";
                     mail = (Outlook.MailItem)app.CreateItem(Outlook.OlItemType.olMailItem);
                     step.Text = "ใส่ผู้รับ";
