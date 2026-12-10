@@ -66,6 +66,14 @@ namespace EdataManagement.Services
             return resultData;
         }
 
+        public OutputOnDbProperty searchDocumentCustomers(SettingEmailProperty dataItem)
+        {
+            UseSettingConnection();
+            sql = sqlFactory.searchDocumentCustomers(dataItem);
+            resultData = base.SearchBySql(sql);
+            return resultData;
+        }
+
         public OutputOnDbProperty searchCustomersSharingGroup(SettingEmailProperty dataItem)
         {
             UseSettingConnection();

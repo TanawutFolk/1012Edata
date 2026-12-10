@@ -79,6 +79,11 @@ namespace EdataManagement.Controllers
             return Run(() => models.searchConfiguredEdataTypes(dataItem));
         }
 
+        public DataTable searchDocumentCustomers(SettingEmailProperty dataItem)
+        {
+            return Run(() => models.searchDocumentCustomers(dataItem));
+        }
+
         public DataTable searchCustomersSharingGroup(SettingEmailProperty dataItem)
         {
             return Run(() => models.searchCustomersSharingGroup(dataItem));

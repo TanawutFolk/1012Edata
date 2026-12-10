@@ -44,6 +44,12 @@ namespace EdataManagement.Models
             return _resultData;
         }
 
+        public OutputOnDbProperty searchDocumentCustomers(SettingEmailProperty dataItem)
+        {
+            _resultData = _services.searchDocumentCustomers(dataItem);
+            return _resultData;
+        }
+
         public OutputOnDbProperty searchCustomersSharingGroup(SettingEmailProperty dataItem)
         {
             _resultData = _services.searchCustomersSharingGroup(dataItem);

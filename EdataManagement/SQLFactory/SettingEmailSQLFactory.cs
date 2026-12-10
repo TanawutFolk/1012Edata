@@ -109,16 +109,48 @@ namespace EdataManagement.SQLFactory
             return sql;
         }
 
-        /// <summary>Bind a new (empty) group to a product + customer + E-data type, with its log row.</summary>
-        public string insertDocumentGroup(SettingEmailProperty dataItem)
+        /// <summary>
+        /// Customers of one product with Email specs, and whether a spec of theirs uses file format 6 / 8: format 8
+        /// sends the Serial List mail, format 6 the Serial List and the Wafer (EmailCls cases 6 / 8).
+        /// </summary>
+        public string searchDocumentCustomers(SettingEmailProperty dataItem)
+        {
+            sql = "SELECT ic.Customer AS `CUSTOMER_NAME` " +
+                  ", MAX(CASE WHEN a.FILE_FORMATS_ID = 6 THEN 1 ELSE 0 END) AS `HAS_FORMAT_6` " +
+                  ", MAX(CASE WHEN a.FILE_FORMATS_ID = 8 THEN 1 ELSE 0 END) AS `HAS_FORMAT_8` " +
+                  "FROM `" + dataItem.dbProduct + "`.info_cus_condition ic " +
+                  "INNER JOIN key_send_methods_" + dataItem.productName + " k ON (k.KEY_ID = ic.CusCondition_ID) " +
+                  "LEFT JOIN email_attach_" + dataItem.productName + " a ON (a.KEY_ID = ic.CusCondition_ID) " +
+                  "WHERE ic.Inuse = 1 AND k.SEND_METHODS_ID = 3 " +
+                  "GROUP BY ic.Customer " +
+                  "ORDER BY ic.Customer ASC ";
+
+            return sql;
+        }
+
+        /// <summary>
+        /// Which group the Serial List / Wafer mail of a product + customer goes to: a new row, or the group changed
+        /// (the key is PRODUCT_NAME + CUSTOMER + DOCUMENT_ID). Written in the Save of Manage Recipients.
+        /// </summary>
+        public string saveDocumentGroup(string productName, string customerName, int documentId, int groupId, string user)
         {
             sql = "INSERT INTO key_group_email_document (PRODUCT_NAME, CUSTOMER, DOCUMENT_ID, GROUP_ID, UPDATE_USER, UPDATE_DATE) " +
-                  "VALUES ('" + Esc(dataItem.productName) + "', '" + Esc(dataItem.customerName) + "', " + dataItem.documentId + ", " +
-                  dataItem.newGroupId + ", '" + Esc(dataItem.createUser) + "', NOW()); " +
+                  "VALUES ('" + Esc(productName) + "', '" + Esc(customerName) + "', " + documentId + ", " + groupId + ", " +
+                  "LEFT('" + Esc(user) + "', 20), NOW()) " +
+                  "ON DUPLICATE KEY UPDATE GROUP_ID = VALUES(GROUP_ID), UPDATE_USER = VALUES(UPDATE_USER), UPDATE_DATE = NOW() ";
 
-                  "INSERT INTO log_setting_edata (PRODUCT, TABLE_NAME, KEY_ID, CUSTOMER, SPEC, OLD_VALUE, NEW_VALUE, CHANGE_USER, CHANGE_DATE) " +
-                  "VALUES ('" + Esc(dataItem.productName) + "', 'key_group_email_document', " + dataItem.documentId + ", '" +
-                  Esc(dataItem.customerName) + "', 'new group', NULL, " + dataItem.newGroupId + ", '" + Esc(dataItem.createUser) + "', NOW()) ";
+            return sql;
+        }
+
+        /// <summary>Log of saveDocumentGroup: KEY_ID = the document, SPEC = its name, OLD / NEW = the group (NULL = none before).</summary>
+        public string logDocumentGroup(string productName, string customerName, int documentId, string documentName,
+            int? oldGroupId, int newGroupId, string user)
+        {
+            sql = "INSERT INTO log_setting_edata (PRODUCT, TABLE_NAME, KEY_ID, CUSTOMER, SPEC, OLD_VALUE, NEW_VALUE, CHANGE_USER, CHANGE_DATE) " +
+                  "VALUES ('" + Esc(productName) + "', 'key_group_email_document', " + documentId + ", " +
+                  "LEFT('" + Esc(customerName) + "', 100), LEFT('" + Esc(documentName) + "', 50), " +
+                  (oldGroupId.HasValue ? oldGroupId.Value.ToString() : "NULL") + ", " + newGroupId + ", " +
+                  "LEFT('" + Esc(user) + "', 20), NOW()) ";
 
             return sql;
         }
@@ -311,7 +343,7 @@ namespace EdataManagement.SQLFactory
         /// <summary>Every Serial List / Wafer group with its product + customer (who a group's mail goes to).</summary>
         public string searchAllDocumentGroups()
         {
-            sql = "SELECT d.GROUP_ID, d.PRODUCT_NAME AS `PRODUCT`, d.CUSTOMER AS `CUSTOMER_NAME` " +
+            sql = "SELECT d.GROUP_ID, d.PRODUCT_NAME AS `PRODUCT`, d.CUSTOMER AS `CUSTOMER_NAME`, d.DOCUMENT_ID " +
                   ", IFNULL(doc.DOCUMENT_NAME, CONCAT('Document ', d.DOCUMENT_ID)) AS `DOCUMENT_NAME` " +
                   "FROM key_group_email_document d " +
                   "LEFT JOIN info_document doc ON (doc.DOCUMENT_ID = d.DOCUMENT_ID) " +

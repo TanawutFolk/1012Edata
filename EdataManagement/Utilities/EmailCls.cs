@@ -50,8 +50,8 @@ namespace EdataManagement.Utilities
         private const int DOC_WAFER = 3;
 
         /// <summary>
-        /// TO / CC of a Serial List or Wafer mail, from key_group_email_document (set in Setting, Mail type
-        /// Serial List / Wafer). Setting\EmailSetting.ini is no longer read. Nobody there = says so and
+        /// TO / CC of a Serial List or Wafer mail, from key_group_email_document (set in Setting > Manage by Email,
+        /// button Mail type, ADMIN). Setting\EmailSetting.ini is no longer read. Nobody there = says so and
         /// returns null, the caller then stops.
         /// </summary>
         private List<string> GetDocumentRecipients(ShippingProperty ship, int documentId, string recipientType)
@@ -63,7 +63,7 @@ namespace EdataManagement.Utilities
             MessageBox.Show($"ไม่พบผู้รับ {recipientType.ToUpper()} ของเมล {mailType} ในฐานข้อมูล\n" +
                             $"Product: {ship.productName}\n" +
                             $"ลูกค้า: {ship.customerName}\n" +
-                            $"ตั้งผู้รับได้ที่หน้า Setting (Mail type: {mailType})",
+                            $"ตั้งผู้รับได้ที่ Setting > Manage by Email > ปุ่ม Mail type (ADMIN)",
                             "ไม่พบผู้รับ", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return null;
         }

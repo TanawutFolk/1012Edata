@@ -22,8 +22,11 @@ namespace EdataManagement.Views.Setting
     /// Save writes them all. Also here: the name of a group (double-click GROUP; info_group_name, shown in Setting
     /// only) and, for ADMIN, "+ Group ใหม่" - a new group is written with its first members and needs a TO (the
     /// database has no group table, a group exists through its members). Specs are moved to it on the Spec page.
-    /// Writes insert / delete / TO-CC of info_group_email, new info_email rows, info_group_name, and one
-    /// log_setting_edata row per change (PRODUCT = BY EMAIL, CUSTOMER = who gets the group's mail), in one transaction.
+    /// ADMIN also picks the group of a mail type (Mail type: info_document, per product + customer,
+    /// key_group_email_document). LD data is shown only (it goes by spec); Serial List / Wafer are sent with that group
+    /// and need a TO and a CC, as the sending does; JPEF File / If-Im data can be set but are not sent on their own yet.
+    /// Writes insert / delete / TO-CC of info_group_email, new info_email rows, info_group_name, key_group_email_document,
+    /// and one log_setting_edata row per change (PRODUCT = BY EMAIL, CUSTOMER = who gets the group's mail), in one transaction.
     /// Opened by ucSpecSetting only while that page has nothing staged; Open returns how many changes were saved.
     /// </summary>
     internal class EmailGroupsDialog : Form
@@ -35,6 +38,13 @@ namespace EdataManagement.Views.Setting
         private const int CONFIRM_MAX_LINES = 14;
         private const int USED_BY_MAX_CHARS = 90;
         private const int MEMBER_PANEL_WIDTH = 470;
+
+        // info_document ids. LD data goes to the group of each spec (Spec page); Serial List / Wafer are their own
+        // mail with a group per product + customer (EmailCls DOC_SERIAL_LIST / DOC_WAFER); the other rows
+        // (JPEF File, If-Im data) can be given a group too, but no mail of their own is sent yet.
+        private const int DOC_LD_DATA = 1;
+        private const int DOC_SERIAL_LIST = 2;
+        private const int DOC_WAFER = 3;
 
         private const string LOG_PRODUCT = "BY EMAIL";
         private const string EMAIL_PATTERN = @"^[^@\s]+@[^@\s]+\.[^@\s]+$";
@@ -79,6 +89,44 @@ namespace EdataManagement.Views.Setting
             public string New;
         }
 
+        /// <summary>
+        /// The group of one mail type (Serial List, Wafer ...) of one product + customer: as read (Old = New) or picked here.
+        /// Old null = the mail had no group.
+        /// </summary>
+        private class DocumentGroup
+        {
+            public string Product;
+            public string Customer;
+            public int DocumentId;
+            public string DocumentName;
+            public int? Old;
+            public int New;
+
+            public bool Is(string product, string customer, int documentId)
+            {
+                return DocumentId == documentId &&
+                       string.Equals(Product, product, StringComparison.OrdinalIgnoreCase) &&
+                       string.Equals(Customer, customer, StringComparison.OrdinalIgnoreCase);
+            }
+
+            public string Text()
+            {
+                return Product + " " + Customer + " (" + DocumentName + ")";
+            }
+        }
+
+        /// <summary>An item of a combo box: the id behind the text.</summary>
+        private class Choice
+        {
+            public int Id;
+            public string Text;
+
+            public override string ToString()
+            {
+                return Text;
+            }
+        }
+
         private readonly SettingEmailControllers _emailCon = new SettingEmailControllers();
         private readonly SettingSpecControllers _specCon = new SettingSpecControllers();
         private readonly SettingEmailSQLFactory _emailSql = new SettingEmailSQLFactory();
@@ -113,6 +161,14 @@ namespace EdataManagement.Views.Setting
         /// <summary>Groups made here, not in the database yet; after a Save: the id each one was written with.</summary>
         private readonly List<int> _newGroups = new List<int>();
         private Dictionary<int, int> _writtenGroupIds = new Dictionary<int, int>();
+
+        /// <summary>Mail types with a group as read, the ones given another group here (not saved yet), the mail type names.</summary>
+        private readonly List<DocumentGroup> _documentGroups = new List<DocumentGroup>();
+        private readonly List<DocumentGroup> _documentsStaged = new List<DocumentGroup>();
+        private readonly Dictionary<int, string> _documentNames = new Dictionary<int, string>();
+
+        /// <summary>Per product: the customers with Email specs and their format 6 / 8 flags - read when the button is first used.</summary>
+        private Dictionary<string, DataTable> _documentCustomers;
 
         /// <summary>The address the left side ticks ("" = none) and the group the right side shows (-1 = none).</summary>
         private string _address = "";
@@ -246,6 +302,11 @@ namespace EdataManagement.Views.Setting
                 btnNewGroup.Click += delegate { AddNewGroup(); };
                 top.Controls.Add(btnNewGroup);
                 toolTip.SetToolTip(btnNewGroup, "สร้าง group ใหม่ แล้วเพิ่มคนทางขวา (ต้องมี TO อย่างน้อย 1) - ADMIN");
+
+                Button btnDocument = MakeButton("Mail type", btnNewGroup.Right + 10, 53, 130);
+                btnDocument.Click += delegate { PickDocumentGroup(); };
+                top.Controls.Add(btnDocument);
+                toolTip.SetToolTip(btnDocument, "group ของเมลแต่ละแบบของลูกค้า (LD data / Serial List / Wafer / JPEF File / If-Im data) - ADMIN");
             }
 
             // ---- left: groups ----
@@ -498,7 +559,7 @@ namespace EdataManagement.Views.Setting
         /// <summary>Addresses, every member of every group, names and who uses each group; "" = done, else the error.</summary>
         private string LoadAll()
         {
-            DataTable emails, members, specs, documents, names;
+            DataTable emails, members, specs, documents, documentTypes, names;
 
             using (SettingBusy.Begin(_busyOwner, SettingBusy.LOADING))
             {
@@ -514,9 +575,40 @@ namespace EdataManagement.Views.Setting
                 documents = Busy(() => _emailCon.searchAllDocumentGroups());
                 if (_emailCon.lastError != "") return _emailCon.lastError;
 
+                // names of the mails (info_document); a failed read keeps the names written in the program
+                documentTypes = Busy(() => _emailCon.searchEdataTypes());
+
                 // a failed read = a database without info_group_name: no names, none can be typed
                 names = Busy(() => _specCon.searchGroupNames());
                 _namesReadable = _specCon.lastError == "";
+            }
+
+            // every row of info_document (LD data / Serial List / Wafer / JPEF File / If-Im data on the databases now)
+            _documentNames.Clear();
+            _documentNames[DOC_LD_DATA] = "LD data";
+            _documentNames[DOC_SERIAL_LIST] = "Serial List";
+            _documentNames[DOC_WAFER] = "Wafer";
+            foreach (DataRow row in documentTypes.Rows)
+            {
+                int id = ToInt(row["ID"]);
+                string name = Convert.ToString(row["NAME"]).Trim();
+                if (name != "") _documentNames[id] = name;
+            }
+
+            _documentGroups.Clear();
+            _documentsStaged.Clear();
+            foreach (DataRow row in documents.Rows)
+            {
+                int groupId = ToInt(row["GROUP_ID"]);
+                _documentGroups.Add(new DocumentGroup
+                {
+                    Product = Convert.ToString(row["PRODUCT"]),
+                    Customer = Convert.ToString(row["CUSTOMER_NAME"]),
+                    DocumentId = ToInt(row["DOCUMENT_ID"]),
+                    DocumentName = Convert.ToString(row["DOCUMENT_NAME"]),
+                    Old = groupId,
+                    New = groupId
+                });
             }
 
             _names.Clear();
@@ -815,6 +907,342 @@ namespace EdataManagement.Views.Setting
         }
 
         // =====================================================================
+        // Mail type -> group (ADMIN)
+        // =====================================================================
+        /// <summary>The group a mail type goes to now: picked here, else as read; null = none.</summary>
+        private int? DocumentGroupOf(string product, string customer, int documentId)
+        {
+            DocumentGroup staged = _documentsStaged.FirstOrDefault(d => d.Is(product, customer, documentId));
+            if (staged != null) return staged.New;
+
+            DocumentGroup loaded = _documentGroups.FirstOrDefault(d => d.Is(product, customer, documentId));
+            return loaded == null ? (int?)null : loaded.New;
+        }
+
+        /// <summary>
+        /// Per product, the customers with Email specs (and their format 6 / 8 flags); "" = read, else what failed.
+        /// Read once per window, before the picker is on screen (the loading sheet covers this window).
+        /// </summary>
+        private string LoadDocumentCustomers()
+        {
+            if (_documentCustomers != null) return "";
+
+            Dictionary<string, DataTable> all = new Dictionary<string, DataTable>(StringComparer.OrdinalIgnoreCase);
+            List<string> errors = new List<string>();
+
+            using (SettingBusy.Begin(this, SettingBusy.LOADING))
+            {
+                foreach (SettingEmailProperty product in _products)
+                {
+                    if (string.IsNullOrEmpty(product.productName) || string.IsNullOrEmpty(product.dbProduct)) continue;
+
+                    DataTable customers = Busy(() => _emailCon.searchDocumentCustomers(product));
+                    if (_emailCon.lastError != "")
+                    {
+                        errors.Add(product.productName + ": " + _emailCon.lastError);
+                        continue;
+                    }
+                    if (customers.Rows.Count > 0) all[product.productName] = customers;
+                }
+            }
+
+            if (all.Count == 0)
+            {
+                return errors.Count > 0
+                    ? "อ่านรายชื่อลูกค้าไม่ได้" + Environment.NewLine + string.Join(Environment.NewLine, errors.ToArray())
+                    : "ไม่มีลูกค้าที่มี spec ส่งทาง Email";
+            }
+
+            _documentCustomers = all;
+            return "";
+        }
+
+        /// <summary>
+        /// Whether the customer is offered for the mail: Serial List = a format 8 or 6 spec, Wafer = a format 6 spec
+        /// (the only formats that send them); LD data / JPEF File / If-Im data = any customer with Email specs.
+        /// </summary>
+        private static bool OffersMail(DataRow customer, int documentId)
+        {
+            bool format6 = ToInt(customer["HAS_FORMAT_6"]) == 1;
+            bool format8 = ToInt(customer["HAS_FORMAT_8"]) == 1;
+
+            if (documentId == DOC_SERIAL_LIST) return format6 || format8;
+            if (documentId == DOC_WAFER) return format6;
+            return true;
+        }
+
+        /// <summary>Groups the Email specs of a product + customer use (LD data): "#12, #17"; "" = none.</summary>
+        private string SpecGroupsOf(string product, string customer)
+        {
+            string name = product + " " + customer;
+            return string.Join(", ", _usedBy.Where(p => p.Value.Any(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase)))
+                                             .Select(p => "#" + p.Key).OrderBy(s => s).ToArray());
+        }
+
+        /// <summary>
+        /// ADMIN: which group each mail type (info_document: LD data, Serial List, Wafer, JPEF File, If-Im data) of a
+        /// product + customer goes to. LD data is shown only - it uses the group of each spec (Spec page). Serial List /
+        /// Wafer are sent with this group; JPEF File / If-Im data can be given one, but no mail of their own is sent
+        /// yet. The choice is staged like the other edits and written by Save.
+        /// </summary>
+        private void PickDocumentGroup()
+        {
+            if (!SettingUi.IsAdmin()) return;
+
+            string error = LoadDocumentCustomers();
+            if (error != "")
+            {
+                frmError.ShowError(this, error);
+                return;
+            }
+
+            using (Form form = new Form())
+            {
+                form.Text = "Mail type - group ของเมลแต่ละแบบ";
+                form.StartPosition = FormStartPosition.CenterParent;
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.MinimizeBox = false;
+                form.MaximizeBox = false;
+                form.ClientSize = new Size(640, 330);
+                form.BackColor = Color.White;
+                form.Font = Font;
+
+                const int labelLeft = 16;
+                const int boxLeft = 110;
+                const int boxWidth = 514;
+
+                ComboBox cbProduct = MakeDropDown(boxLeft, 16, 200);
+                ComboBox cbDocument = MakeDropDown(boxLeft, 54, 200);
+                ComboBox cbCustomer = MakeDropDown(boxLeft, 92, 300);
+                Label lbNow = MakeLabel("", boxLeft, 132);
+                ComboBox cbGroup = MakeDropDown(boxLeft, 162, boxWidth);
+                cbGroup.DropDownWidth = 760;
+                cbGroup.MaxDropDownItems = 20;
+
+                Label lbNote = new Label();
+                lbNote.AutoSize = false;
+                lbNote.SetBounds(labelLeft, 202, 608, 76);
+                lbNote.ForeColor = SettingUi.TYPE_CC_TEXT;
+
+                Button ok = MakeButton("ตกลง", 404, 288, 105);
+                Button cancel = MakeButton("ยกเลิก", 519, 288, 105);
+                cancel.DialogResult = DialogResult.Cancel;
+
+                form.Controls.Add(MakeLabel("Product", labelLeft, 20));
+                form.Controls.Add(MakeLabel("Mail type", labelLeft, 58));
+                form.Controls.Add(MakeLabel("ลูกค้า", labelLeft, 96));
+                form.Controls.Add(MakeLabel("ตอนนี้", labelLeft, 132));
+                form.Controls.Add(MakeLabel("Group", labelLeft, 166));
+                form.Controls.AddRange(new Control[] { cbProduct, cbDocument, cbCustomer, lbNow, cbGroup, lbNote, ok, cancel });
+                form.AcceptButton = ok;
+                form.CancelButton = cancel;
+
+                foreach (SettingEmailProperty product in _products)
+                {
+                    if (_documentCustomers.ContainsKey(product.productName ?? "")) cbProduct.Items.Add(product.productName);
+                }
+
+                // every row of info_document, as the old Mail type box listed them
+                foreach (KeyValuePair<int, string> type in _documentNames.OrderBy(p => p.Key))
+                {
+                    cbDocument.Items.Add(new Choice { Id = type.Key, Text = type.Value });
+                }
+
+                // every group on the left, a new one included: "#18   QA Hisilicon   ·   TO 2 / CC 13   ·   [2] 1480 HISILICON ..."
+                foreach (int id in _rowOf.Keys.OrderBy(id => id))
+                {
+                    string used = UsedByText(id, 60);
+                    cbGroup.Items.Add(new Choice
+                    {
+                        Id = id,
+                        Text = GroupText(id) + "   ·   TO " + CountNow(id, RCP_TO) + " / CC " + CountNow(id, RCP_CC) +
+                               (used == "" ? "" : "   ·   " + used)
+                    });
+                }
+
+                Func<string> selProduct = () => Convert.ToString(cbProduct.SelectedItem);
+                Func<int> selDocument = () => cbDocument.SelectedItem == null ? 0 : ((Choice)cbDocument.SelectedItem).Id;
+                Func<string> selCustomer = () => Convert.ToString(cbCustomer.SelectedItem);
+
+                // the customers that can get the mail type chosen (kept when it is still in the list)
+                Action fillCustomers = delegate
+                {
+                    string before = selCustomer();
+                    int document = selDocument();
+
+                    cbCustomer.Items.Clear();
+                    if (selProduct() != "")
+                    {
+                        foreach (DataRow row in _documentCustomers[selProduct()].Rows)
+                        {
+                            if (OffersMail(row, document)) cbCustomer.Items.Add(Convert.ToString(row["CUSTOMER_NAME"]));
+                        }
+                    }
+
+                    int keep = cbCustomer.Items.IndexOf(before);
+                    cbCustomer.SelectedIndex = keep >= 0 ? keep : (cbCustomer.Items.Count > 0 ? 0 : -1);
+                };
+
+                // what the mail goes to now; the group box starts there (else on the group clicked on the left)
+                Action showNow = delegate
+                {
+                    int document = selDocument();
+                    string product = selProduct();
+                    string customer = selCustomer();
+                    bool ldData = document == DOC_LD_DATA;
+                    bool sent = document == DOC_SERIAL_LIST || document == DOC_WAFER;
+
+                    string note;
+                    if (ldData)
+                        note = "LD data ไม่ได้ตั้ง group ที่นี่: ผู้รับคือ group ของแต่ละ spec ตั้งที่หน้า Spec Setting (Recipient Group) - ดูได้อย่างเดียว";
+                    else if (sent)
+                        note = "ตอนส่ง โปรแกรมต้องเจอทั้ง TO และ CC ของ group นี้ ไม่อย่างนั้นจะหยุดที่ \"ไม่พบผู้รับ\"" + Environment.NewLine +
+                               "ลูกค้า = มี spec ส่งทาง Email ด้วย format 8 (Serial List) หรือ 6 (Serial List + Wafer)";
+                    else
+                        note = "เมลแบบนี้ยังไม่มีโค้ดส่งแยก (ไฟล์ไปกับเมล E-data ของ spec) ผูก group ไว้ได้ แต่ตอนนี้ยังไม่มีผลตอนส่ง";
+                    lbNote.Text = note + (ldData ? "" : Environment.NewLine + "ยังไม่เขียนลงฐานข้อมูลจนกว่าจะกด Save ของหน้าต่างนี้");
+
+                    cbGroup.Enabled = !ldData;
+                    ok.Enabled = !ldData;
+                    ok.BackColor = ldData ? SettingUi.BUTTON_DISABLED : SettingUi.BUTTON_BACK;
+
+                    if (customer == "")
+                    {
+                        lbNow.Text = product == "" ? "" : "product นี้ไม่มีลูกค้าที่ส่งเมลแบบนี้";
+                        lbNow.ForeColor = SettingUi.TYPE_CC_TEXT;
+                        cbGroup.SelectedItem = null;
+                        return;
+                    }
+
+                    if (ldData)
+                    {
+                        string groups = SpecGroupsOf(product, customer);
+                        lbNow.Text = groups == "" ? "spec ของลูกค้านี้ยังไม่มี group" : "Group " + groups + "   (ของ spec)";
+                        lbNow.ForeColor = SettingUi.GRID_TEXT;
+                        cbGroup.SelectedItem = null;
+                        return;
+                    }
+
+                    int? now = DocumentGroupOf(product, customer, document);
+                    DocumentGroup loaded = _documentGroups.FirstOrDefault(d => d.Is(product, customer, document));
+                    bool staged = _documentsStaged.Any(d => d.Is(product, customer, document));
+
+                    if (now == null)
+                    {
+                        lbNow.Text = "ยังไม่มี group" + (sent ? " - ตอนนี้ส่งเมลนี้ไม่ได้" : "");
+                        lbNow.ForeColor = sent ? SettingUi.REMOVE_TEXT : SettingUi.TYPE_CC_TEXT;
+                    }
+                    else
+                    {
+                        lbNow.Text = "Group #" + now.Value +
+                                     (staged ? "   (เลือกไว้ ยังไม่ Save" + (loaded == null ? "" : ", ในฐานข้อมูลคือ #" + loaded.Old) + ")" : "");
+                        lbNow.ForeColor = staged ? SettingUi.TAB_ACTIVE_BACK : SettingUi.GRID_TEXT;
+                    }
+
+                    int start = now ?? _selectedGroup;
+                    cbGroup.SelectedItem = cbGroup.Items.Cast<Choice>().FirstOrDefault(c => c.Id == start);
+                };
+
+                cbProduct.SelectedIndexChanged += delegate { fillCustomers(); showNow(); };
+                cbDocument.SelectedIndexChanged += delegate { fillCustomers(); showNow(); };
+                cbCustomer.SelectedIndexChanged += delegate { showNow(); };
+
+                ok.Click += delegate
+                {
+                    if (selDocument() == DOC_LD_DATA) return;
+                    if (selCustomer() == "" || cbGroup.SelectedItem == null)
+                    {
+                        frmError.ShowError(form, "เลือกลูกค้าและ group ก่อน");
+                        return;
+                    }
+                    form.DialogResult = DialogResult.OK;
+                };
+
+                // opens on Serial List, the mail most often set
+                cbDocument.SelectedItem = cbDocument.Items.Cast<Choice>().FirstOrDefault(c => c.Id == DOC_SERIAL_LIST)
+                                          ?? (cbDocument.Items.Count > 0 ? cbDocument.Items[0] : null);
+                if (cbProduct.Items.Count > 0) cbProduct.SelectedIndex = 0;
+
+                if (form.ShowDialog(this) != DialogResult.OK) return;
+
+                StageDocumentGroup(selProduct(), selCustomer(), selDocument(), ((Choice)cbGroup.SelectedItem).Id);
+            }
+        }
+
+        /// <summary>Stage the group of a mail; back to what the database has = nothing staged for it.</summary>
+        private void StageDocumentGroup(string product, string customer, int documentId, int groupId)
+        {
+            _documentsStaged.RemoveAll(d => d.Is(product, customer, documentId));
+
+            DocumentGroup loaded = _documentGroups.FirstOrDefault(d => d.Is(product, customer, documentId));
+            if (loaded == null || loaded.Old != groupId)
+            {
+                _documentsStaged.Add(new DocumentGroup
+                {
+                    Product = loaded == null ? product : loaded.Product,
+                    Customer = loaded == null ? customer : loaded.Customer,
+                    DocumentId = documentId,
+                    DocumentName = _documentNames.ContainsKey(documentId) ? _documentNames[documentId] : "Document " + documentId,
+                    Old = loaded == null ? null : loaded.Old,
+                    New = groupId
+                });
+            }
+
+            txtFind.Text = "";
+            _selectedGroup = groupId;
+            RefreshRows();
+            SelectGroupRow();
+            UpdateSummary();
+        }
+
+        private static ComboBox MakeDropDown(int left, int top, int width)
+        {
+            ComboBox box = new ComboBox();
+            box.DropDownStyle = ComboBoxStyle.DropDownList;
+            box.Location = new Point(left, top);
+            box.Size = new Size(width, 26);
+            return box;
+        }
+
+        /// <summary>The mails sent with their own group (EmailCls stops on either without a TO or a CC).</summary>
+        private static bool IsSentMail(int documentId)
+        {
+            return documentId == DOC_SERIAL_LIST || documentId == DOC_WAFER;
+        }
+
+        /// <summary>
+        /// Mail groups Save refuses: a group picked here with no TO (and, for Serial List / Wafer, no CC - the sending
+        /// stops without one), and a group a Serial List / Wafer mail already uses that loses its last CC here
+        /// (the last TO is stopped by GroupsLeftWithoutTo).
+        /// </summary>
+        private List<string> DocumentGroupProblems(List<Change> changes)
+        {
+            List<string> problems = new List<string>();
+            HashSet<int> edited = new HashSet<int>(changes.Select(c => c.GroupId));
+
+            foreach (DocumentGroup mail in _documentsStaged)
+            {
+                bool noTo = CountNow(mail.New, RCP_TO) == 0;
+                bool noCc = IsSentMail(mail.DocumentId) && CountNow(mail.New, RCP_CC) == 0;
+                if (!noTo && !noCc) continue;
+
+                problems.Add(mail.Text() + " → Group #" + mail.New + " ไม่มี " + (noTo && noCc ? "TO และ CC" : noTo ? "TO" : "CC"));
+            }
+
+            foreach (DocumentGroup mail in _documentGroups)
+            {
+                if (!IsSentMail(mail.DocumentId)) continue;
+                if (_documentsStaged.Any(d => d.Is(mail.Product, mail.Customer, mail.DocumentId))) continue;
+                if (!edited.Contains(mail.New) || CountNow(mail.New, RCP_CC) > 0) continue;
+
+                bool hadCc = LoadedAddresses(mail.New).Any(a => LoadedType(mail.New, a) == RCP_CC);
+                if (hadCc) problems.Add(mail.Text() + " → Group #" + mail.New + " จะไม่เหลือ CC");
+            }
+
+            return problems;
+        }
+
+        // =====================================================================
         // left grid
         // =====================================================================
         /// <summary>Any click shows the group on the right; the tick / TYPE cells also edit the opened address.</summary>
@@ -1060,6 +1488,12 @@ namespace EdataManagement.Views.Setting
             if (added > 0) parts.Add("+" + added);
             if (switched > 0) parts.Add("สลับ " + switched);
             if (!_newGroups.Contains(groupId) && _namesStaged.ContainsKey(groupId)) parts.Add("ชื่อใหม่");
+
+            // mail types moved to / away from the group
+            int mailsIn = _documentsStaged.Count(d => d.New == groupId);
+            int mailsOut = _documentsStaged.Count(d => d.Old == groupId);
+            if (mailsOut > 0) parts.Add("-เมล " + mailsOut);
+            if (mailsIn > 0) parts.Add("+เมล " + mailsIn);
 
             return string.Join("  ", parts.ToArray());
         }
@@ -1318,14 +1752,15 @@ namespace EdataManagement.Views.Setting
 
         private int PendingCount()
         {
-            return Changes().Count + NameChanges().Count;
+            return Changes().Count + NameChanges().Count + _documentsStaged.Count;
         }
 
         private void UpdateSummary()
         {
             List<Change> changes = Changes();
             int names = NameChanges().Count;
-            int total = changes.Count + names;
+            int mails = _documentsStaged.Count;
+            int total = changes.Count + names + mails;
 
             if (total == 0)
             {
@@ -1340,6 +1775,7 @@ namespace EdataManagement.Views.Setting
 
                 lbSummary.Text = "จะบันทึก " + total + " รายการ ใน " + groups + " group: เพิ่ม " + added + ", ลบ " + removed +
                                  ", สลับ TO/CC " + switched + (names > 0 ? ", ชื่อ group " + names : "") +
+                                 (mails > 0 ? ", Mail type " + mails : "") +
                                  Environment.NewLine + HINT;
             }
 
@@ -1351,7 +1787,7 @@ namespace EdataManagement.Views.Setting
             List<Change> changes = Changes();
             List<NameChange> names = NameChanges();
 
-            if (changes.Count + names.Count == 0)
+            if (changes.Count + names.Count + _documentsStaged.Count == 0)
             {
                 lbSummary.Text = (_newGroups.Count > 0
                     ? "group ใหม่ยังไม่มีคน: คลิก group ใหม่ แล้วเพิ่มคนทางขวา (ต้องมี TO)"
@@ -1365,6 +1801,15 @@ namespace EdataManagement.Views.Setting
                 frmError.ShowError(this, SAVE_STOPPED + Environment.NewLine +
                     string.Join(", ", noTo.Select(id => "Group #" + id).ToArray()) + " จะไม่มีผู้รับ TO" + Environment.NewLine +
                     "group ต้องมี TO อย่างน้อย 1 คน: เพิ่ม TO หรือเปลี่ยนคนใน group เป็น TO ก่อน");
+                return;
+            }
+
+            List<string> mailProblems = DocumentGroupProblems(changes);
+            if (mailProblems.Count > 0)
+            {
+                frmError.ShowError(this, SAVE_STOPPED + Environment.NewLine +
+                    string.Join(Environment.NewLine, mailProblems.ToArray()) + Environment.NewLine +
+                    "group ของ Mail type ต้องมี TO; ของ Serial List / Wafer ต้องมีทั้ง TO และ CC ไม่อย่างนั้นตอนส่งโปรแกรมจะหยุดที่ \"ไม่พบผู้รับ\"");
                 return;
             }
 
@@ -1388,7 +1833,7 @@ namespace EdataManagement.Views.Setting
                 return;
             }
 
-            int saved = changes.Count + names.Count;
+            int saved = changes.Count + names.Count + _documentsStaged.Count;
             _savedCount += saved;
 
             // read everything again, so the window shows what the database now holds;
@@ -1507,6 +1952,12 @@ namespace EdataManagement.Views.Setting
                 batch.Add(_specSql.saveGroupName(MapGroup(groupIds, name.GroupId), name.New, user));
             }
 
+            // mail types: a group made here goes in with the id it is written with
+            foreach (DocumentGroup mail in _documentsStaged)
+            {
+                batch.Add(_emailSql.saveDocumentGroup(mail.Product, mail.Customer, mail.DocumentId, MapGroup(groupIds, mail.New), user));
+            }
+
             // log: one row per new group, per address per group (CUSTOMER = who gets the group's mail), per name
             foreach (int staged in newGroups)
             {
@@ -1524,6 +1975,12 @@ namespace EdataManagement.Views.Setting
             {
                 if (name.New == "" && _newGroups.Contains(name.GroupId)) continue;
                 batch.Add(_specSql.logGroupNameChange(LOG_PRODUCT, MapGroup(groupIds, name.GroupId), name.Old, name.New, user));
+            }
+
+            foreach (DocumentGroup mail in _documentsStaged)
+            {
+                batch.Add(_emailSql.logDocumentGroup(mail.Product, mail.Customer, mail.DocumentId, mail.DocumentName,
+                    mail.Old, MapGroup(groupIds, mail.New), user));
             }
 
             batch.Add(_emailSql.clearAppUser());
@@ -1575,7 +2032,19 @@ namespace EdataManagement.Views.Setting
                     .Select(n => "#" + n.GroupId + " = " + (n.New == "" ? "(ไม่มีชื่อ)" : n.New)).ToArray()));
             }
 
-            if (groups.Contains(GROUP_INTERNAL))
+            if (_documentsStaged.Count > 0)
+            {
+                lines.Add("");
+                lines.Add("Mail type:");
+                foreach (DocumentGroup mail in _documentsStaged.Take(CONFIRM_MAX_LINES))
+                {
+                    lines.Add("  " + mail.Text() + "  →  " + GroupText(mail.New) +
+                              (mail.Old.HasValue ? "   (เดิม #" + mail.Old.Value + ")" : "   (ยังไม่เคยมี group)"));
+                }
+                if (_documentsStaged.Count > CONFIRM_MAX_LINES) lines.Add("  ... และอีก " + (_documentsStaged.Count - CONFIRM_MAX_LINES));
+            }
+
+            if (groups.Contains(GROUP_INTERNAL) || _documentsStaged.Any(d => d.New == GROUP_INTERNAL))
             {
                 lines.Add("");
                 lines.Add("#0 ใช้ร่วมกับลูกค้าอื่นและโปรแกรมอื่น (เช่น uITLA)");

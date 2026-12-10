@@ -110,7 +110,11 @@ yyMMdd-Shipping Data\
   - การเช็ครหัสผ่าน portal (Security Center API) **ปิดอยู่** – ช่อง Password ไม่ถูกอ่าน (`frmLogin.btnLoginn_Click`)
 - **Spec** (`ucSpecSetting`): send method / file format / group / subject / body ของแต่ละ spec; กรอบ Recipients ทางขวาแสดงผู้รับของ group (ดูอย่างเดียว)
 - **Manage Recipients** (`EmailGroupsDialog`, ปุ่มในกรอบ Recipients หรือดับเบิลคลิกอีเมล): ที่เดียวที่แก้ผู้รับ – ซ้าย: เปิดอีเมลหนึ่งแล้วติ๊ก / สลับ TO-CC หลาย group, ขวา: คลิก group แล้วเพิ่ม / ลบ / สลับ TO-CC หลายคน; ทั้งสองฝั่ง Save ครั้งเดียว (`info_group_email`), ตั้งชื่อ group (`info_group_name`), ADMIN สร้าง group ใหม่ได้ (ต้องมี TO); log ใช้ `PRODUCT = 'BY EMAIL'`
-  - group ของ Serial List / Wafer (`key_group_email_document`) แก้ผู้รับได้ที่นี่ แต่การผูก group ใหม่ให้ลูกค้าต้องใช้ SQL script
+  - group ของ Serial List / Wafer (`key_group_email_document`) แก้ผู้รับได้ที่นี่ และ ADMIN เลือก group ของแต่ละ Mail type (ทุกแถวของ `info_document`: LD data / Serial List / Wafer / JPEF File / If-Im data) ต่อ product + ลูกค้า ได้ที่ปุ่ม **Mail type**
+    - LD data: ดูอย่างเดียว (ผู้รับคือ group ของ spec ตั้งที่หน้า Spec)
+    - Serial List (ลูกค้าที่มี spec Email format 8 หรือ 6) / Wafer (format 6): ใช้ตอนส่งจริง group ต้องมีทั้ง TO และ CC
+    - JPEF File / If-Im data: ตั้งได้ (group ต้องมี TO) แต่ยังไม่มีโค้ดส่งเมลแยก
+    - บันทึกพร้อม Save, log ใน `log_setting_edata` TABLE_NAME = `key_group_email_document`
 - **Login Permission** (`ucLoginSetting`): เห็นเฉพาะ ADMIN
 - **Database selector**: สลับ `qa_oc_test` ↔ `qa_oc` – เขียนลง `.exe.config` แล้วเปิดโปรแกรมใหม่ (`DatabaseSelection`)
 - ทุกการแก้บันทึกลง `log_setting_edata`
